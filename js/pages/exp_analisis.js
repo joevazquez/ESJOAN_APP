@@ -33,6 +33,13 @@ export async function tabAnalisis(d) {
   const banda = h('select', { class: 'input' }, h('option', { value: '' }, '— Selecciona —'), BANDAS.map((b) => h('option', { value: b, selected: b === previo?.banda_riesgo }, b)));
   let extraido = previo?.extraido || {};
 
+  // Si el broker captura el score a mano (p. ej. el PDF no lo traía), sugiere la banda de riesgo.
+  score.addEventListener('change', async () => {
+    const v = Number(score.value);
+    if (!(v >= 300 && v <= 850)) return;
+    try { const sugerida = await api.mapearScoreABanda(v); if (sugerida) banda.value = sugerida; } catch { /* la banda se elige a mano */ }
+  });
+
   const selEstado = docsEstado.length > 1 ? h('select', { class: 'input' }, docsEstado.map((x) => h('option', { value: x.id }, x.nombre_archivo))) : null;
   const selBuro = docsBuro.length > 1 ? h('select', { class: 'input' }, docsBuro.map((x) => h('option', { value: x.id }, x.nombre_archivo))) : null;
 
@@ -53,9 +60,15 @@ export async function tabAnalisis(d) {
       if (r.montoCreditosActivos != null) montoCred.querySelector('input').value = Math.round(r.montoCreditosActivos).toLocaleString('es-MX');
       if (r.numCreditosActivos != null) numCred.value = r.numCreditosActivos;
       atrasos.checked = !!r.tieneAtrasos;
+      // El Buró es la fuente más completa de pagos de deudas (incluye créditos que no se
+      // domicilian en la cuenta), así que su total tiene prioridad sobre el del estado de cuenta.
+      if (r.pagoMensualEstimado != null) deuda.querySelector('input').value = Math.round(r.pagoMensualEstimado).toLocaleString('es-MX');
       if (r.score != null) { const sugerida = await api.mapearScoreABanda(r.score); if (sugerida) banda.value = sugerida; }
       extraido = { ...extraido, buro: { ...r, docId: doc.id, extraidoEn: new Date().toISOString() } };
       evidenciaBuro.replaceChildren(h('p', { class: 'small muted', style: 'margin:6px 0 2px' }, `De: ${doc.nombre_archivo}`), ...r.evidencia.map((ev) => h('div', { class: 'small', style: 'color:var(--muted)' }, '• ', ev)));
+      if (r.score == null) {
+        msg.replaceChildren(banner('warn', h('p', null, h('strong', null, 'Este reporte no trae score. '), 'Pasa con "Mi Buró" y otros reportes sin calificación. Captura el score a mano (la banda de riesgo se sugiere sola) o pide al cliente su Reporte de Crédito Especial con Score.')));
+      }
       toast('Datos del Buró extraídos. Revísalos antes de confirmar.', 'ok');
     } catch (e) { msg.replaceChildren(banner('bad', 'No se pudo leer el Buró de Crédito: ' + api.mensajeError(e))); }
   });
@@ -66,7 +79,9 @@ export async function tabAnalisis(d) {
     try {
       const { doc, resultado: r } = await extraerDe(docsEstado, selEstado, 'estado');
       if (r.ingresoMensualEstimado != null) ingreso.querySelector('input').value = Math.round(r.ingresoMensualEstimado).toLocaleString('es-MX');
-      if (r.deudaMensualEstimada != null) deuda.querySelector('input').value = Math.round(r.deudaMensualEstimada).toLocaleString('es-MX');
+      // Solo llena la deuda si está vacía: si ya vino del Buró, ese dato es más completo.
+      const deudaInput = deuda.querySelector('input');
+      if (r.deudaMensualEstimada != null && !deudaInput.value.trim()) deudaInput.value = Math.round(r.deudaMensualEstimada).toLocaleString('es-MX');
       extraido = { ...extraido, estadoCuenta: { ...r, docId: doc.id, extraidoEn: new Date().toISOString() } };
       const meses = r.mesesDetectados != null ? ` (${r.mesesDetectados} mes(es) detectados)` : '';
       evidenciaEstado.replaceChildren(h('p', { class: 'small muted', style: 'margin:6px 0 2px' }, `De: ${doc.nombre_archivo}${meses}`), ...r.evidencia.map((ev) => h('div', { class: 'small', style: 'color:var(--muted)' }, '• ', ev)));
