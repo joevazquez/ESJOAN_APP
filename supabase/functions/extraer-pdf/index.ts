@@ -109,11 +109,16 @@ function explicarErrorAnthropic(status: number, texto: string): string {
   if (t.includes('credit balance')) return 'La cuenta de Anthropic no tiene saldo. Recarga créditos en console.anthropic.com → Billing.';
   if (status === 401) return 'La llave de Anthropic no es válida. Revisa el secreto ANTHROPIC_API_KEY en Supabase.';
   if (status === 403) return 'La llave de Anthropic no tiene permiso para usar este modelo.';
-  if (status === 404 || t.includes('model')) return `El modelo "${ANTHROPIC_MODEL}" no está disponible. Cambia el secreto ANTHROPIC_MODEL en Supabase.`;
+  if (status === 404 || t.includes('not_found_error')) return `El modelo "${ANTHROPIC_MODEL}" no está disponible. Cambia el secreto ANTHROPIC_MODEL en Supabase.`;
   if (status === 413 || t.includes('too large') || t.includes('too long')) return 'El PDF es demasiado grande para leerlo de una vez. Sube una versión con menos páginas.';
   if (status === 429) return 'Se alcanzó el límite de uso de Anthropic. Espera un minuto e inténtalo de nuevo.';
   if (status === 529 || status >= 500) return 'El servicio de Anthropic está saturado o caído. Inténtalo en unos minutos.';
-  return `Anthropic rechazó la solicitud (error ${status}). Revisa los logs de la función extraer-pdf.`;
+  return `Anthropic rechazó la solicitud (error ${status}): ${mensajeAnthropic(texto)}`;
+}
+
+function mensajeAnthropic(texto: string): string {
+  try { const m = JSON.parse(texto)?.error?.message; if (m) return String(m).slice(0, 180); } catch { /* no era JSON */ }
+  return texto.slice(0, 180);
 }
 
 async function llamarClaude(pdfBase64: string, tipo: 'buro' | 'estado_cuenta') {
@@ -130,9 +135,13 @@ async function llamarClaude(pdfBase64: string, tipo: 'buro' | 'estado_cuenta') {
     },
     body: JSON.stringify({
       model: ANTHROPIC_MODEL,
-      max_tokens: 1536,
+      max_tokens: 4096,
       tools: [tool],
-      tool_choice: { type: 'tool', name: tool.name },
+      // Claude Sonnet 5.5 ya no acepta forzar la herramienta (tool_choice "tool"/"any" → error 400).
+      // Con "auto" la usa porque el prompt se lo pide; si no la usa, abajo se reporta el error.
+      tool_choice: { type: 'auto' },
+      // Sin razonamiento previo: es una extracción, no necesita "pensar" antes, y así es más rápida y barata.
+      thinking: { type: 'between_tools' },
       messages: [
         {
           role: 'user',
@@ -153,7 +162,10 @@ async function llamarClaude(pdfBase64: string, tipo: 'buro' | 'estado_cuenta') {
   }
   const data = await resp.json();
   const bloque = (data.content || []).find((c: { type: string }) => c.type === 'tool_use');
-  if (!bloque) throw new Error('Claude no devolvió los datos en el formato esperado.');
+  if (!bloque) {
+    console.error('Respuesta sin tool_use:', JSON.stringify(data).slice(0, 1000));
+    throw new Error('Claude no devolvió los datos en el formato esperado. Inténtalo de nuevo.');
+  }
   return bloque.input;
 }
 

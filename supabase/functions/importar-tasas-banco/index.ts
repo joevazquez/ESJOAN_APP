@@ -131,6 +131,11 @@ Repórtalo con la herramienta "reportar_tarifas": una fila por cada combinación
 
 En "avisos" dime, en español y de forma breve: qué hoja(s) usaste como fuente, qué tan seguro estás de la lectura, y cualquier cosa ambigua, contradictoria o que no pudiste determinar (por ejemplo si el archivo parece tener tasas de más de una fecha, o si una hoja tenía fórmulas que no pudiste seguir). Esto es apoyo para un administrador que SIEMPRE revisa el resultado contra el archivo original antes de guardar nada — nunca se guarda automáticamente.`;
 
+function mensajeAnthropic(texto: string): string {
+  try { const m = JSON.parse(texto)?.error?.message; if (m) return String(m).slice(0, 180); } catch { /* no era JSON */ }
+  return texto.slice(0, 180);
+}
+
 async function llamarClaude(texto: string, truncado: boolean) {
   const notaTruncado = truncado ? '\n\n(Nota: el archivo tenía más hojas de las que te puedo mandar aquí; estas son las primeras que cupieron. Si la tabla de tasas no aparece, dilo en los avisos.)' : '';
   const resp = await fetch('https://api.anthropic.com/v1/messages', {
@@ -140,17 +145,27 @@ async function llamarClaude(texto: string, truncado: boolean) {
       model: ANTHROPIC_MODEL,
       max_tokens: 8192,
       tools: [TOOL],
-      tool_choice: { type: 'tool', name: TOOL.name },
+      // Claude Sonnet 5.5 ya no acepta forzar la herramienta (tool_choice "tool"/"any" → error 400).
+      tool_choice: { type: 'auto' },
+      thinking: { type: 'between_tools' },
       messages: [{ role: 'user', content: PROMPT + notaTruncado + '\n\n--- CONTENIDO DEL ARCHIVO ---\n' + texto }],
     }),
   });
   if (!resp.ok) {
     const t = await resp.text().catch(() => '');
-    throw new Error(`Anthropic respondió ${resp.status}: ${t.slice(0, 500)}`);
+    console.error(`Anthropic respondió ${resp.status}: ${t.slice(0, 1000)}`);
+    // Mensaje corto: la app oculta los de más de 220 caracteres.
+    const msg = t.toLowerCase().includes('credit balance')
+      ? 'La cuenta de Anthropic no tiene saldo. Recarga créditos en console.anthropic.com → Billing.'
+      : `Anthropic rechazó la solicitud (error ${resp.status}): ${mensajeAnthropic(t)}`;
+    throw new Error(msg);
   }
   const data = await resp.json();
   const bloque = (data.content || []).find((c: { type: string }) => c.type === 'tool_use');
-  if (!bloque) throw new Error('Claude no devolvió los datos en el formato esperado.');
+  if (!bloque) {
+    console.error('Respuesta sin tool_use:', JSON.stringify(data).slice(0, 1000));
+    throw new Error('Claude no devolvió los datos en el formato esperado. Inténtalo de nuevo.');
+  }
   return bloque.input as { filas: unknown[]; avisos: string[] };
 }
 
