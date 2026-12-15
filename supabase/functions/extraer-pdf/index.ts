@@ -21,7 +21,7 @@
 // Secretos que necesita además de los que Supabase inyecta solo
 // (SUPABASE_URL, SUPABASE_ANON_KEY, SUPABASE_SERVICE_ROLE_KEY):
 //   supabase secrets set ANTHROPIC_API_KEY=sk-ant-...
-//   supabase secrets set ANTHROPIC_MODEL=claude-sonnet-4-5-20250929   (opcional, ver nota abajo)
+//   supabase secrets set ANTHROPIC_MODEL=claude-sonnet-5-5   (opcional, ver nota abajo)
 //
 // NOTA sobre el modelo: usa el id de modelo de Anthropic vigente al momento
 // de desplegar (verifícalo en https://docs.claude.com/en/docs/about-claude/models).
@@ -32,8 +32,8 @@ import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 const SUPABASE_URL = Deno.env.get('SUPABASE_URL')!;
 const SUPABASE_ANON_KEY = Deno.env.get('SUPABASE_ANON_KEY')!;
 const SERVICE_ROLE_KEY = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!;
-const ANTHROPIC_API_KEY = Deno.env.get('ANTHROPIC_API_KEY')!;
-const ANTHROPIC_MODEL = Deno.env.get('ANTHROPIC_MODEL') || 'claude-sonnet-4-5-20250929';
+const ANTHROPIC_API_KEY = Deno.env.get('ANTHROPIC_API_KEY') || '';
+const ANTHROPIC_MODEL = Deno.env.get('ANTHROPIC_MODEL') || 'claude-sonnet-5-5';
 const BUCKET = 'expedientes';
 
 // Solo la app de ESJOAN puede llamar esta función desde un navegador.
@@ -100,7 +100,24 @@ const PROMPT_BURO = `Eres un asistente que ayuda a un broker hipotecario mexican
 
 const PROMPT_ESTADO = `Eres un asistente que ayuda a un broker hipotecario mexicano a leer un estado de cuenta bancario adjunto en PDF. Extrae: el ingreso mensual estimado (a partir de depósitos de nómina recurrentes, no depósitos aislados), la deuda mensual estimada (a partir de domiciliaciones o pagos recurrentes de créditos/tarjetas), y cuántos meses distintos cubre el documento. Usa la herramienta "reportar_estado_cuenta" para responder. Si un dato no se puede determinar, repórtalo como null. En "evidencia" cita, en español y de forma breve, las cifras o movimientos exactos del documento en los que basaste cada dato, para que el broker pueda verificarlos contra el PDF original antes de confirmar nada — esto es solo apoyo, la decisión final siempre la toma una persona.`;
 
+// Traduce los errores de la API de Anthropic a un mensaje corto que el broker
+// (o el admin) pueda entender y corregir. La app oculta los mensajes de más de
+// 220 caracteres, por eso aquí nunca se devuelve el JSON crudo de Anthropic.
+function explicarErrorAnthropic(status: number, texto: string): string {
+  const t = texto.toLowerCase();
+  if (!ANTHROPIC_API_KEY) return 'Falta configurar la llave de Anthropic (secreto ANTHROPIC_API_KEY en Supabase).';
+  if (t.includes('credit balance')) return 'La cuenta de Anthropic no tiene saldo. Recarga créditos en console.anthropic.com → Billing.';
+  if (status === 401) return 'La llave de Anthropic no es válida. Revisa el secreto ANTHROPIC_API_KEY en Supabase.';
+  if (status === 403) return 'La llave de Anthropic no tiene permiso para usar este modelo.';
+  if (status === 404 || t.includes('model')) return `El modelo "${ANTHROPIC_MODEL}" no está disponible. Cambia el secreto ANTHROPIC_MODEL en Supabase.`;
+  if (status === 413 || t.includes('too large') || t.includes('too long')) return 'El PDF es demasiado grande para leerlo de una vez. Sube una versión con menos páginas.';
+  if (status === 429) return 'Se alcanzó el límite de uso de Anthropic. Espera un minuto e inténtalo de nuevo.';
+  if (status === 529 || status >= 500) return 'El servicio de Anthropic está saturado o caído. Inténtalo en unos minutos.';
+  return `Anthropic rechazó la solicitud (error ${status}). Revisa los logs de la función extraer-pdf.`;
+}
+
 async function llamarClaude(pdfBase64: string, tipo: 'buro' | 'estado_cuenta') {
+  if (!ANTHROPIC_API_KEY) throw new Error(explicarErrorAnthropic(0, ''));
   const tool = tipo === 'buro' ? TOOL_BURO : TOOL_ESTADO;
   const prompt = tipo === 'buro' ? PROMPT_BURO : PROMPT_ESTADO;
 
@@ -130,7 +147,9 @@ async function llamarClaude(pdfBase64: string, tipo: 'buro' | 'estado_cuenta') {
 
   if (!resp.ok) {
     const texto = await resp.text().catch(() => '');
-    throw new Error(`Anthropic respondió ${resp.status}: ${texto.slice(0, 500)}`);
+    // El detalle completo queda en los logs de la función (Supabase → Edge Functions → extraer-pdf → Logs).
+    console.error(`Anthropic respondió ${resp.status}: ${texto.slice(0, 1000)}`);
+    throw new Error(explicarErrorAnthropic(resp.status, texto));
   }
   const data = await resp.json();
   const bloque = (data.content || []).find((c: { type: string }) => c.type === 'tool_use');
